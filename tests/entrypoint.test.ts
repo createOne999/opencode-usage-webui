@@ -5,13 +5,13 @@ import type { DashboardStatus } from "../rpc"
 type Command = { name: string; description?: string; execute: () => Promise<void> }
 type SetupContext = Parameters<typeof plugin.setup>[0]
 
-function harness(port: unknown, failCommand = false, failRpc = false) {
+function harness(port: unknown, failCommand = false, failRpc = false, project = "current-project", directory = "D:/project") {
   const commands: Command[] = []
   let definition: unknown
   let status: (() => Promise<DashboardStatus>) | undefined
   const context = {
     options: { port },
-    location: { directory: "D:/project", project: { id: "current-project" } },
+    location: { directory, project: { id: project } },
     command: {
       async transform(callback: (editor: { add(definition: Command): void }) => void) {
         if (failCommand) throw new Error("registration failed")
@@ -35,7 +35,7 @@ function harness(port: unknown, failCommand = false, failRpc = false) {
       if (!status) throw new Error("RPC status was not registered")
       return status()
     },
-    setup: () => plugin.setup(context as unknown as SetupContext),
+    setup: (entry = plugin) => entry.setup(context as unknown as SetupContext),
   }
 }
 
@@ -66,7 +66,7 @@ describe("plugin entrypoint", () => {
     if (builtCleanup) cleanups.push(builtCleanup)
   })
 
-  test("keeps the command and RPC available when the port is occupied", async () => {
+  test("uses a free port and reuses it when another service occupies the preferred port", async () => {
     const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("occupied") })
     try {
       const app = harness(occupied.port)
@@ -75,20 +75,89 @@ describe("plugin entrypoint", () => {
 
       expect(app.commands[0]?.name).toBe("usage-dashboard")
       const status = await app.readStatus()
-      expect(status).toEqual({
-        url: `http://127.0.0.1:${occupied.port}/stats`,
-        ready: false,
-        error: { code: "portInUse", message: expect.any(String) },
-      })
-      expect(status.error?.message).toContain("options.port")
-      const spawn = spyOn(Bun, "spawn").mockImplementation(() => { throw new Error("must not spawn") })
-      try {
-        await expect(app.commands[0]!.execute()).rejects.toThrow("options.port")
-        expect(spawn).not.toHaveBeenCalled()
-      } finally { spawn.mockRestore() }
+      expect(status.ready).toBe(true)
+      expect(status.url).not.toBe(`http://127.0.0.1:${occupied.port}/stats`)
+      const second = harness(occupied.port)
+      const bundled = (await import(new URL("../dist/index.js", import.meta.url).href)).default as typeof plugin
+      const release = await second.setup(bundled)
+      try { expect(await second.readStatus()).toEqual(status) } finally { await release?.() }
+      expect((await fetch(status.url)).status).toBe(200)
+      expect(await (await fetch(occupied.url)).text()).toBe("occupied")
     } finally {
       await occupied.stop(true)
     }
+  })
+
+  for (const peer of ["existing", "new"]) {
+    test(`${peer} instance reuses the fallback after the preferred port becomes free`, async () => {
+      const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("busy") })
+      const owner = harness(occupied.port)
+      const app = harness(occupied.port)
+      try {
+        const stop = await owner.setup()
+        if (stop) cleanups.push(stop)
+        const status = await owner.readStatus()
+        if (peer === "new") await occupied.stop(true)
+        const release = await app.setup()
+        if (release) cleanups.push(release)
+        if (peer === "existing") await occupied.stop(true)
+        expect(await app.readStatus()).toEqual(status)
+      } finally { await occupied.stop(true) }
+    })
+  }
+
+  test("concurrent instances share one fallback", async () => {
+    const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("busy") })
+    try {
+      const apps = [harness(occupied.port), harness(occupied.port)]
+      await Promise.all(apps.map(async app => {
+        const stop = await app.setup()
+        if (stop) cleanups.push(stop)
+      }))
+      expect(await apps[0]!.readStatus()).toEqual(await apps[1]!.readStatus())
+    } finally { await occupied.stop(true) }
+  })
+
+  test("reuses only the same project and directory and recovers when its owner stops", async () => {
+    const owner = harness(0)
+    const stop = await owner.setup()
+    const status = await owner.readStatus()
+    const port = Number(new URL(status.url).port)
+    const same = harness(port)
+    const other = harness(port, false, false, "other-project")
+    try {
+      const worktree = harness(port, false, false, "current-project", "D:/worktree")
+      for (const app of [same, other, worktree]) {
+        const release = await app.setup()
+        if (release) cleanups.push(release)
+      }
+      expect(await same.readStatus()).toEqual(status)
+      expect((await worktree.readStatus()).url).not.toBe(status.url)
+      expect((await other.readStatus()).url).not.toBe(status.url)
+      expect((await other.readStatus()).ready).toBe(true)
+    } finally { await stop?.() }
+    expect(await same.readStatus()).toEqual(status)
+    expect((await fetch(status.url)).status).toBe(200)
+  })
+
+  test("recognizes an older dashboard by its projects response without taking ownership", async () => {
+    let ready = true
+    const legacy = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: (request) => new URL(request.url).pathname === "/api/projects" && request.headers.get("x-dashboard-request") === "1"
+        ? Response.json({ current: "current-project", directory: "D:/project", projects: [] })
+        : new Response("legacy", { status: ready ? 200 : 503 }),
+    })
+    try {
+      const app = harness(legacy.port)
+      const cleanup = await app.setup()
+      const status = await app.readStatus()
+      ready = false
+      try { expect((await app.readStatus()).error?.code).toBe("missingBuild") } finally { await cleanup?.() }
+      ready = true
+      expect(status.url).toBe(`${legacy.url}stats`)
+      expect(await (await fetch(status.url)).text()).toBe("legacy")
+    } finally { await legacy.stop(true) }
   })
 
   test("cleanup releases the listener", async () => {
