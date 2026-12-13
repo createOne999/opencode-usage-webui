@@ -41,6 +41,9 @@ export function startDashboard(options: Options) {
       if (url.pathname.startsWith("/api/")) {
         // A custom header forces cross-origin browser requests through a denied CORS preflight.
         if (request.headers.get("x-dashboard-request") !== "1") return fail(403, "requestHeader", "대시보드 요청 헤더가 필요합니다.")
+        // Older dashboards ignore this flag and return the same identity with the full project list.
+        if (url.pathname === "/api/projects" && url.searchParams.get("identity") === "1")
+          return json({ current: options.projectID, directory: options.directory, projects: [] })
         const detail = url.pathname.match(/^\/api\/sessions\/(ses_[\w-]{1,252})\/(requests|history)$/)
         if (!["/api/stats", "/api/projects", "/api/sessions"].includes(url.pathname) && !detail) return fail(404, "notFound", "Not found")
 
